@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Delta 11 - Pro Suzuka (BT)</title>
+    <style>
+        body { background: #111; color: #fff; font-family: sans-serif; text-align: center; margin: 0; }
+        #header { padding: 10px; background: #222; font-size: 14px; }
+        #main { font-size: 80px; font-weight: bold; margin: 20px 0; }
+        #status { color: #aaa; font-size: 18px; margin-bottom: 20px; }
+        button { padding: 15px 30px; font-size: 20px; background: #007bff; color: white; border: none; border-radius: 5px; }
+        #log { font-family: monospace; font-size: 12px; text-align: left; padding: 10px; height: 100px; overflow-y: scroll; background: #000; }
+    </style>
+</head>
+<body>
+
+<div id="header">鈴鹿 第6セッション - Delta 11 BT</div>
+<div id="main">00.00</div>
+<div id="status">M5 DISCONNECTED</div>
+<button id="connectBtn">M5に接続</button>
+
+<div id="log"></div>
+
+<script>
+// --- 設定：GASのURL ---
+const GAS_URL = "https://script.google.com/macros/s/AKfycbyNIzYchHg_J0obGf2vFYR3f-81mp6s31vteG7-KYt0WbEORWmrnZZLaKxVp-lvzZeL/exec"; // ★Kat'zさんのGAS URLに書き換えてください
+
+// --- 判定用ゲート：Settings画像より ---
+const gateFinish = { p1: {lat: 34.845117, lng: 136.538775}, p2: {lat: 34.844881, lng: 136.538420} };
+
+let lastPoint = null;
+let lapStartTime = 0;
+let bleChar = null;
+
+// ロガー
+function log(msg) {
+    const div = document.getElementById('log');
+    div.innerHTML = msg + "<br>" + div.innerHTML;
+}
+
+// BLE接続処理
+document.getElementById('connectBtn').addEventListener('click', async () => {
+    try {
+        log("M5を検索中...");
+        const device = await navigator.bluetooth.requestDevice({
+            filters: [{ name: 'M5_SUZUKA_PRO' }],
+            optionalServices: ['4fafc201-1fb5-459e-8fcc-c5c9c331914b']
+        });
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService('4fafc201-1fb5-459e-8fcc-c5c9c331914b');
+        bleChar = await service.getCharacteristic('beb5483e-36e1-4688-b7f5-ea07361b26a8');
+        
+        await bleChar.startNotifications();
+        bleChar.addEventListener('characteristicvaluechanged', handleData);
+        
+        document.getElementById('status').innerText = "M5 CONNECTED";
+        document.getElementById('status').style.color = "#0f0";
+        log("接続完了：5Hzデータ待機中");
+    } catch (e) {
+        log("エラー: " + e);
+    }
+});
+
+// M5からのデータ受信ハンドラ
+function handleData(event) {
+    const raw = new TextDecoder().decode(event.target.value);
+    const lines = raw.split('\n');
+
+    lines.forEach(line => {
+        if (!line) return;
+        const parts = line.split(',');
+        const type = parts[0];
+
+        if (type === 'G') { // GPS生データ受信
+            const lat = parseFloat(parts[1]);
+            const lng = parseFloat(parts[2]);
+            const speed = parseFloat(parts[3]);
+            processGPS(lat, lng, speed);
+        } 
+        else if (type === 'B') { // ボトム速度確定値受信
+            const name = parts[1];
+            const val = parseFloat(parts[2]);
+            sendToGAS({ type: "BOTTOM", name: name, value: val });
+            log(`Bottom: ${name} = ${val}km/h`);
+        }
+    });
+}
+
+// デルタ11 核心ロジック：ベクトル交差判定
+function processGPS(lat, lng, speed) {
+    const currentPoint = { lat, lng, time: Date.now() };
+    document.getElementById('main').innerText = speed.toFixed(1);
+
+    if (lastPoint) {
+        // フィニッシュライン判定
+        const crossingTime = checkGate(lastPoint, currentPoint, gateFinish);
+        if (crossingTime) {
+            if (lapStartTime > 0) {
+                const lapTime = (crossingTime - lapStartTime) / 1000;
+                sendToGAS({ type: "FINISH", value: lapTime });
+                log("LAP: " + lapTime.toFixed(3));
+            }
+            lapStartTime = crossingTime;
+        }
+    }
+    lastPoint = currentPoint;
+}
+
+// ベクトル外積を用いた線分交差判定 (Delta 11ロジックそのまま)
+function checkGate(p1, p2, gate) {
+    const denom = (gate.p2.lat - gate.p1.lat) * (p2.lng - p1.lng) - (gate.p2.lng - gate.p1.lng) * (p2.lat - p1.lat);
+    if (Math.abs(denom) < 1e-12) return null;
+
+    const ua = ((gate.p2.lng - gate.p1.lng) * (p1.lat - gate.p1.lat) - (gate.p2.lat - gate.p1.lat) * (p1.lng - gate.p1.lng)) / denom;
+    const ub = ((p2.lng - p1.lng) * (p1.lat - gate.p1.lat) - (p2.lat - p1.lat) * (p1.lng - gate.p1.lng)) / denom;
+
+    if (ua >= 0 && ua <= 1 && ub >= 0 && ub <= 1) {
+        return p1.time + (p2.time - p1.time) * ua; // ミリ秒補間
+    }
+    return null;
+}
+
+// GASへの送信
+async function sendToGAS(payload) {
+    try {
+        await fetch(GAS_URL, {
+            method: 'POST',
+            mode: 'no-cors',
+            body: JSON.stringify(payload)
+        });
+    } catch (e) {
+        console.error("GAS送信失敗", e);
+    }
+}
+</script>
+</body>
+</html>
